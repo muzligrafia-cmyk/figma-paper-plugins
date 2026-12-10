@@ -1,0 +1,168 @@
+<style>
+  * { box-sizing: border-box; }
+  html, body { height: 100%; }
+  body {
+    margin: 0; padding: 16px; display: flex; flex-direction: column; gap: 10px;
+    font: 16px/1.4 Inter, system-ui, sans-serif;
+    background: var(--figma-color-bg, #fff); color: var(--figma-color-text, #222);
+  }
+  #status { padding: 10px 12px; border-radius: 8px; font-size: 15px; background: var(--figma-color-bg-secondary, #f2f2f2); }
+  #status.ok { background: rgba(13,153,255,.14); }
+  #status.bad { background: rgba(242,72,34,.15); }
+  #q {
+    width: 100%; font-size: 20px; padding: 12px 14px; min-height: 54px;
+    border-radius: 8px; border: 2px solid var(--figma-color-border, #ccc);
+    background: var(--figma-color-bg, #fff); color: inherit; outline: none;
+  }
+  #q:focus { border-color: #0d99ff; }
+  .bar { display: flex; gap: 10px; align-items: center; }
+  select { flex: 1; font-size: 16px; padding: 8px; min-height: 44px; border-radius: 6px; }
+  #count { font-size: 14px; opacity: .7; white-space: nowrap; }
+  #list { flex: 1; overflow-y: auto; border-radius: 8px; }
+  .item {
+    display: flex; align-items: center; gap: 12px; padding: 8px 10px; min-height: 64px;
+    border-radius: 8px; cursor: pointer;
+  }
+  .item:hover { background: var(--figma-color-bg-hover, #f0f0f0); }
+  .item.active { background: rgba(13,153,255,.18); }
+  .thumb { width: 48px; height: 48px; border-radius: 6px; flex: none; background: var(--figma-color-bg-secondary, #e6e6e6) center/cover; }
+  .name { font-size: 17px; font-weight: 600; }
+  .cat { font-size: 14px; opacity: .7; }
+  .tick { margin-left: auto; font-size: 20px; color: #0d99ff; }
+  mark { background: rgba(255,199,0,.55); color: inherit; border-radius: 2px; }
+  .hint { font-size: 14px; opacity: .7; padding: 6px 4px; }
+</style>
+
+<div id="status">Looking for your Paper types component…</div>
+<input id="q" type="text" placeholder="Type part of a paper name…" autocomplete="off" autofocus>
+<div class="bar">
+  <select id="brand"><option value="">All brands</option></select>
+  <span id="count"></span>
+</div>
+<div id="list"></div>
+<div class="hint">↑ ↓ to move, Enter to pick, Esc to close</div>
+
+<script>
+  var papers = [], current = null, shown = [], active = 0, thumbs = {};
+  var $ = function (id) { return document.getElementById(id); };
+
+  function norm(s) { return String(s).normalize('NFD').replace(/[̀-ͯ]/g, '').toLowerCase(); }
+  function esc(s) { return String(s).replace(/[&<>"]/g, function (c) { return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]; }); }
+
+  function bigrams(s) { var a = []; s = s.replace(/\s+/g, ' '); for (var i = 0; i < s.length - 1; i++) a.push(s.slice(i, i + 2)); return a; }
+  function similarity(a, b) {
+    var x = bigrams(a), y = bigrams(b); if (!x.length || !y.length) return 0;
+    var pool = y.slice(), hit = 0;
+    x.forEach(function (g) { var i = pool.indexOf(g); if (i >= 0) { hit++; pool.splice(i, 1); } });
+    return 2 * hit / (x.length + y.length);
+  }
+
+  function search() {
+    var q = norm($('q').value.trim()), brand = $('brand').value;
+    var pool = papers.filter(function (p) { return !brand || p.category === brand; });
+    var fuzzy = false;
+    if (!q) shown = pool.slice();
+    else {
+      var tokens = q.split(/\s+/), squash = q.replace(/\s+/g, '');
+      var scored = [];
+      pool.forEach(function (p) {
+        var name = norm(p.paper), hay = name + ' ' + norm(p.category);
+        var words = hay.split(/\s+/);
+        var all = tokens.every(function (t) { return hay.indexOf(t) >= 0; });
+        if (!all && hay.replace(/\s+/g, '').indexOf(squash) < 0) return; // "colorstyle" finds "Color Style"
+        var score = 0;
+        tokens.forEach(function (t) { score += words.some(function (w) { return w.indexOf(t) === 0; }) ? 2 : 1; });
+        if (name.indexOf(q) === 0) score += 3;
+        scored.push({ p: p, s: score });
+      });
+      if (!scored.length) { // nothing contains it: show the closest names instead (typos)
+        fuzzy = true;
+        pool.forEach(function (p) {
+          var name = norm(p.paper);
+          var best = similarity(q, name);
+          name.split(/\s+/).forEach(function (w) { best = Math.max(best, similarity(q, w)); });
+          if (best > 0.3) scored.push({ p: p, s: best });
+        });
+        scored = scored.sort(function (a, b) { return b.s - a.s; });
+        var top = scored.length ? scored[0].s : 0;
+        scored = scored.filter(function (x) { return x.s >= top - 0.12; }).slice(0, 8);
+      } else scored.sort(function (a, b) { return b.s - a.s || a.p.paper.localeCompare(b.p.paper); });
+      shown = scored.map(function (x) { return x.p; });
+    }
+    active = 0;
+    render(fuzzy);
+  }
+
+  function highlight(text) {
+    var q = norm($('q').value.trim()); if (!q) return esc(text);
+    var n = norm(text), marks = new Array(text.length).fill(false);
+    q.split(/\s+/).forEach(function (t) {
+      var i = n.indexOf(t); if (i >= 0) for (var k = i; k < i + t.length; k++) marks[k] = true;
+    });
+    var out = '', open = false;
+    for (var i = 0; i < text.length; i++) {
+      if (marks[i] && !open) { out += '<mark>'; open = true; }
+      if (!marks[i] && open) { out += '</mark>'; open = false; }
+      out += esc(text[i]);
+    }
+    return out + (open ? '</mark>' : '');
+  }
+
+  function render(fuzzy) {
+    $('count').textContent = fuzzy ? 'No exact match, closest:' : shown.length + ' paper' + (shown.length === 1 ? '' : 's');
+    $('list').innerHTML = shown.map(function (p, i) {
+      var t = thumbs[p.id] ? 'style="background-image:url(' + thumbs[p.id] + ')"' : '';
+      return '<div class="item' + (i === active ? ' active' : '') + '" data-i="' + i + '">' +
+        '<div class="thumb" data-id="' + p.id + '" ' + t + '></div>' +
+        '<div><div class="name">' + highlight(p.paper) + '</div><div class="cat">' + esc(p.category) + '</div></div>' +
+        (p.paper === current ? '<span class="tick">✓</span>' : '') + '</div>';
+    }).join('') || '<div class="hint">No papers match.</div>';
+  }
+
+  function setActive(i) {
+    if (!shown.length) return;
+    active = Math.max(0, Math.min(shown.length - 1, i));
+    var items = $('list').querySelectorAll('.item');
+    items.forEach(function (el, k) { el.classList.toggle('active', k === active); });
+    items[active].scrollIntoView({ block: 'nearest' });
+  }
+  function pick(i) {
+    var p = shown[i]; if (!p) return;
+    parent.postMessage({ pluginMessage: { type: 'apply', id: p.id } }, '*');
+    $('q').focus(); $('q').select();
+  }
+
+  $('q').oninput = search;
+  $('brand').onchange = function () { search(); $('q').focus(); };
+  $('list').onclick = function (e) { var it = e.target.closest('.item'); if (it) pick(+it.dataset.i); };
+  document.onkeydown = function (e) {
+    if (e.key === 'ArrowDown') { setActive(active + 1); e.preventDefault(); }
+    else if (e.key === 'ArrowUp') { setActive(active - 1); e.preventDefault(); }
+    else if (e.key === 'Enter') { pick(active); e.preventDefault(); }
+    else if (e.key === 'Escape') parent.postMessage({ pluginMessage: { type: 'close' } }, '*');
+  };
+
+  onmessage = function (e) {
+    var m = e.data.pluginMessage; if (!m) return;
+    if (m.type === 'state') {
+      papers = m.papers; current = m.current;
+      var st = $('status');
+      if (!m.found) { st.className = 'bad'; st.textContent = 'No Paper types component found. Select an instance of it, or open the page it lives on.'; }
+      else if (m.count) { st.className = 'ok'; st.textContent = 'Pick a paper to switch the ' + m.count + ' selected instance' + (m.count === 1 ? '' : 's') + '.'; }
+      else { st.className = ''; st.textContent = 'Nothing selected: picking a paper drops a new “' + m.setName + '” in the middle of the screen.'; }
+      var brands = Array.from(new Set(papers.map(function (p) { return p.category; }).filter(Boolean))).sort();
+      var keep = $('brand').value;
+      $('brand').innerHTML = '<option value="">All brands</option>' + brands.map(function (b) { return '<option>' + esc(b) + '</option>'; }).join('');
+      $('brand').value = brands.indexOf(keep) >= 0 ? keep : '';
+      search();
+    }
+    if (m.type === 'thumbs') {
+      m.items.forEach(function (t) {
+        if (!thumbs[t.id]) thumbs[t.id] = URL.createObjectURL(new Blob([t.bytes], { type: 'image/png' }));
+        var el = document.querySelector('.thumb[data-id="' + t.id + '"]');
+        if (el) el.style.backgroundImage = 'url(' + thumbs[t.id] + ')';
+      });
+    }
+  };
+  $('q').focus();
+</script>

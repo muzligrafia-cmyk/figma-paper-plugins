@@ -1,0 +1,15 @@
+# Paper swatch images are company material: keep them out of this repo
+*.jpg
+*.jpeg
+*.png
+*.gif
+*.webp
+*.tif
+*.tiff
+*.psd
+*.ai
+digital_papers/
+
+# System files
+Thumbs.db
+.DS_Store
