@@ -1,0 +1,271 @@
+<style>
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; padding: 20px;
+    font: 16px/1.45 Inter, system-ui, sans-serif;
+    background: var(--figma-color-bg, #fff);
+    color: var(--figma-color-text, #222);
+  }
+  h1 { font-size: 22px; margin: 0 0 16px; }
+  .step { margin-bottom: 18px; }
+  .label { font-weight: 600; font-size: 17px; margin-bottom: 6px; }
+  .status { padding: 12px 14px; border-radius: 8px; font-size: 15px; }
+  .ok  { background: rgba(20,174,92,.15); }
+  .bad { background: rgba(242,72,34,.15); }
+  button, .pick {
+    display: block; width: 100%; min-height: 50px;
+    font: 600 17px/1 Inter, system-ui, sans-serif;
+    border-radius: 8px; border: 2px solid var(--figma-color-border, #ccc);
+    background: var(--figma-color-bg-secondary, #f2f2f2);
+    color: inherit; cursor: pointer; text-align: center; padding: 15px 10px;
+  }
+  .pick input { display: none; }
+  .primary { background: #0d99ff; color: #fff; border-color: #0d99ff; }
+  button:disabled { opacity: .4; cursor: default; }
+  .hint { font-size: 14px; opacity: .75; margin-top: 6px; }
+  .row { display: flex; gap: 10px; margin-top: 10px; }
+  .row > div { flex: 1; }
+  select { width: 100%; font-size: 16px; padding: 10px; border-radius: 6px; min-height: 44px; }
+  label.check { display: flex; align-items: center; gap: 10px; margin-top: 10px; font-size: 16px; }
+  label.check input { width: 22px; height: 22px; }
+  .summary { font-size: 16px; }
+  details { margin-top: 6px; font-size: 14px; }
+  details summary { cursor: pointer; font-size: 15px; }
+  .bar { height: 14px; background: var(--figma-color-bg-secondary, #eee); border-radius: 7px; overflow: hidden; margin-top: 10px; display: none; }
+  .bar > div { height: 100%; width: 0; background: #0d99ff; transition: width .15s; }
+  #result { margin-top: 12px; font-size: 16px; }
+</style>
+
+<h1>Paper Variant Importer</h1>
+
+<div class="step">
+  <div class="label">1. Select the component</div>
+  <div id="status" class="status bad">Checking…</div>
+</div>
+
+<div class="step">
+  <div class="label">2. Pick your CSV list</div>
+  <label class="pick"><span id="csvLabel">Choose CSV file…</span><input id="csv" type="file" accept=".csv,.txt,.tsv"></label>
+  <div id="cols" style="display:none">
+    <div class="row">
+      <div><div class="hint">Image file column</div><select id="imgCol"></select></div>
+      <div><div class="hint">Paper name column</div><select id="nameCol"></select></div>
+    </div>
+    <div style="margin-top:10px"><div class="hint">Category column (optional)</div><select id="catCol"></select></div>
+    <label class="check"><input id="header" type="checkbox"> First row is headings (skip it)</label>
+  </div>
+</div>
+
+<div class="step">
+  <div class="label">3. Pick all the images</div>
+  <label class="pick"><span id="imgLabel">Choose images…</span><input id="imgs" type="file" multiple accept="image/*"></label>
+  <div class="hint">In the file window, press Ctrl+A to select every image in the folder.</div>
+</div>
+
+<div class="step">
+  <div id="summary" class="summary"></div>
+</div>
+
+<div class="step">
+  <label class="check" style="margin-top:0"><input id="replace" type="checkbox"> Replace existing papers</label>
+  <div class="hint">On: papers already in the set get the new image, name text and category. Off: they're skipped.</div>
+</div>
+
+<button id="go" class="primary" disabled>Create variants</button>
+<div class="bar" id="bar"><div></div></div>
+<div id="result"></div>
+
+<script>
+  var rows = [], files = [], fileMap = new Map(), selectionOk = false, busy = false;
+  var $ = function (id) { return document.getElementById(id); };
+
+  // ---------- CSV ----------
+  function decode(buf) {
+    try { return new TextDecoder('utf-8', { fatal: true }).decode(buf); }
+    catch (e) { return new TextDecoder('windows-1250').decode(buf); } // older Hungarian Excel exports
+  }
+  function detectDelim(line) {
+    var c = { ',': 0, ';': 0, '\t': 0 }, q = false;
+    for (var i = 0; i < line.length; i++) {
+      var ch = line[i];
+      if (ch === '"') q = !q; else if (!q && ch in c) c[ch]++;
+    }
+    return Object.keys(c).sort(function (a, b) { return c[b] - c[a]; })[0];
+  }
+  function parseCSV(text) {
+    text = text.replace(/^﻿/, '');
+    var d = detectDelim(text.split(/\r?\n/)[0]);
+    var out = [], row = [], f = '', q = false;
+    for (var i = 0; i < text.length; i++) {
+      var ch = text[i];
+      if (q) {
+        if (ch === '"' && text[i + 1] === '"') { f += '"'; i++; }
+        else if (ch === '"') q = false;
+        else f += ch;
+      } else if (ch === '"') q = true;
+      else if (ch === d) { row.push(f); f = ''; }
+      else if (ch === '\n' || ch === '\r') {
+        if (ch === '\r' && text[i + 1] === '\n') i++;
+        row.push(f); out.push(row); row = []; f = '';
+      } else f += ch;
+    }
+    row.push(f); out.push(row);
+    return out.filter(function (r) { return r.some(function (c) { return c.trim() !== ''; }); });
+  }
+
+  // ---------- matching ----------
+  function keyOf(s) { return String(s).trim().replace(/^.*[\\/]/, '').normalize('NFC').toLowerCase(); }
+  function stripExt(s) { return s.replace(/\.[a-z0-9]{2,5}$/i, ''); }
+  function lookup(v) {
+    var k = keyOf(v);
+    if (!k) return null;
+    return fileMap.get(k) || fileMap.get('~' + stripExt(k)) || fileMap.get('~' + k) || null;
+  }
+  function colCount() { return rows.reduce(function (m, r) { return Math.max(m, r.length); }, 0); }
+
+  function guessColumns() {
+    var n = colCount(), best = 0, bestScore = -1;
+    for (var c = 0; c < n; c++) {
+      var score = 0;
+      rows.forEach(function (r) {
+        var v = r[c] || '';
+        if (files.length ? lookup(v) : /\.(png|jpe?g|gif|webp|bmp|tiff?)$/i.test(v.trim())) score++;
+      });
+      if (score > bestScore) { bestScore = score; best = c; }
+    }
+    $('imgCol').value = best;
+    var nameGuess = 0;
+    for (var c2 = 0; c2 < n; c2++) if (c2 !== best) { nameGuess = c2; break; }
+    if (n > 1) $('nameCol').value = nameGuess;
+    $('catCol').value = -1;
+    for (var c3 = 0; c3 < n; c3++) if (/categ|brand|márka|marka|kategória|kategoria/i.test((rows[0] || [])[c3] || '')) $('catCol').value = c3;
+    var first = rows[0] || [];
+    var firstMatches = files.length ? !!lookup(first[best] || '') : /\.(png|jpe?g|gif|webp)$/i.test(first[best] || '');
+    $('header').checked = !firstMatches && rows.length > 1;
+  }
+
+  function fillSelects() {
+    var n = colCount(), first = rows[0] || [];
+    ['imgCol', 'nameCol'].forEach(function (id) {
+      var s = $(id); s.innerHTML = '';
+      for (var c = 0; c < n; c++) {
+        var o = document.createElement('option');
+        o.value = c; o.textContent = 'Column ' + (c + 1) + (first[c] ? ': ' + first[c].slice(0, 24) : '');
+        s.appendChild(o);
+      }
+    });
+    var cs = $('catCol'); cs.innerHTML = '<option value="-1">— none (use “Uncategorized”) —</option>';
+    for (var c3 = 0; c3 < n; c3++) {
+      var o3 = document.createElement('option');
+      o3.value = c3; o3.textContent = 'Column ' + (c3 + 1) + (first[c3] ? ': ' + first[c3].slice(0, 24) : '');
+      cs.appendChild(o3);
+    }
+    $('cols').style.display = 'block';
+  }
+
+  function buildItems() {
+    var ic = +$('imgCol').value, nc = +$('nameCol').value, cc = +$('catCol').value;
+    var data = $('header').checked ? rows.slice(1) : rows;
+    var ready = [], missing = [];
+    data.forEach(function (r) {
+      var name = (r[nc] || '').trim(), img = (r[ic] || '').trim();
+      if (!name && !img) return;
+      if (!name) name = stripExt(img.replace(/^.*[\\/]/, ''));
+      var f = lookup(img);
+      if (f) ready.push({ name: name, category: cc >= 0 ? (r[cc] || '').trim() : '', file: f }); else missing.push(name + (img ? '  →  ' + img : '  (no image given)'));
+    });
+    return { ready: ready, missing: missing };
+  }
+
+  function refresh() {
+    var s = $('summary');
+    if (!rows.length || !files.length) {
+      s.innerHTML = '';
+      $('go').disabled = true; $('go').textContent = 'Create variants';
+      return;
+    }
+    var r = buildItems();
+    var html = '<b>' + r.ready.length + '</b> paper' + (r.ready.length === 1 ? '' : 's') + ' ready to import.';
+    if (r.missing.length) {
+      html += '<br><b>' + r.missing.length + '</b> row' + (r.missing.length === 1 ? '' : 's') +
+        ' without a matching image:<details><summary>Show which</summary>' +
+        r.missing.map(function (m) { return escapeHtml(m); }).join('<br>') + '</details>';
+    }
+    s.innerHTML = html;
+    $('go').textContent = 'Create ' + r.ready.length + ' variant' + (r.ready.length === 1 ? '' : 's');
+    $('go').disabled = busy || !selectionOk || r.ready.length === 0;
+  }
+  function escapeHtml(s) { return s.replace(/[&<>]/g, function (c) { return { '&': '&amp;', '<': '&lt;', '>': '&gt;' }[c]; }); }
+
+  // ---------- image bytes (converts odd formats to PNG, Figma takes PNG/JPG/GIF) ----------
+  async function bytesFor(file) {
+    if (/^image\/(png|jpeg|gif)$/.test(file.type)) return new Uint8Array(await file.arrayBuffer());
+    var bmp = await createImageBitmap(file);
+    var cv = document.createElement('canvas');
+    cv.width = bmp.width; cv.height = bmp.height;
+    cv.getContext('2d').drawImage(bmp, 0, 0);
+    var blob = await new Promise(function (res) { cv.toBlob(res, 'image/png'); });
+    return new Uint8Array(await blob.arrayBuffer());
+  }
+
+  // ---------- events ----------
+  $('csv').onchange = async function (e) {
+    var f = e.target.files[0]; if (!f) return;
+    rows = parseCSV(decode(await f.arrayBuffer()));
+    $('csvLabel').textContent = '✓ ' + f.name + ' (' + rows.length + ' rows)';
+    fillSelects(); guessColumns(); refresh();
+  };
+  $('imgs').onchange = function (e) {
+    files = Array.prototype.slice.call(e.target.files);
+    fileMap = new Map();
+    files.forEach(function (f) {
+      var k = keyOf(f.name);
+      fileMap.set(k, f); fileMap.set('~' + stripExt(k), f);
+    });
+    $('imgLabel').textContent = '✓ ' + files.length + ' image' + (files.length === 1 ? '' : 's') + ' picked';
+    if (rows.length) guessColumns();
+    refresh();
+  };
+  ['imgCol', 'nameCol', 'catCol', 'header'].forEach(function (id) { $(id).onchange = refresh; });
+
+  $('go').onclick = async function () {
+    busy = true; $('go').disabled = true; $('result').textContent = 'Reading images…';
+    var r = buildItems(), items = [];
+    for (var i = 0; i < r.ready.length; i++) {
+      try { items.push({ name: r.ready[i].name, category: r.ready[i].category, bytes: await bytesFor(r.ready[i].file) }); }
+      catch (e) { /* unreadable image, skipped below */ }
+    }
+    $('bar').style.display = 'block';
+    $('result').textContent = 'Building variants…';
+    parent.postMessage({ pluginMessage: { type: 'import', items: items, replace: $('replace').checked } }, '*');
+  };
+
+  onmessage = function (e) {
+    var m = e.data.pluginMessage; if (!m) return;
+    if (m.type === 'status') {
+      selectionOk = m.ok;
+      $('status').textContent = m.text;
+      $('status').className = 'status ' + (m.ok ? 'ok' : 'bad');
+      refresh();
+    }
+    if (m.type === 'progress') $('bar').firstElementChild.style.width = (100 * m.done / m.total) + '%';
+    if (m.type === 'error') {
+      busy = false; $('result').innerHTML = '<b>Stopped:</b> ' + escapeHtml(m.message); refresh();
+    }
+    if (m.type === 'done') {
+      busy = false;
+      var html = '<b>Done!</b> Created ' + m.created + ' new, replaced ' + m.replaced.length + '.';
+      if (m.replaced.length) html += '<details><summary>' + m.replaced.length + ' replaced</summary>' +
+        m.replaced.map(escapeHtml).join('<br>') + '</details>';
+      if (m.skipped.length) html += '<details><summary>' + m.skipped.length + ' skipped</summary>' +
+        m.skipped.map(escapeHtml).join('<br>') + '</details>';
+      if (m.failed.length) html += '<details open><summary>' + m.failed.length + ' failed</summary>' +
+        m.failed.map(escapeHtml).join('<br>') + '</details>';
+      html += '<div style="margin-top:12px"><button onclick="parent.postMessage({pluginMessage:{type:\'close\'}},\'*\')">Close</button></div>';
+      $('result').innerHTML = html;
+      refresh();
+    }
+  };
+
+  parent.postMessage({ pluginMessage: { type: 'check' } }, '*');
+</script>
